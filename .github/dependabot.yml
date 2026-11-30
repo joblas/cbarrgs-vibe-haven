@@ -7,11 +7,7 @@ updates:
       day: monday
     open-pull-requests-limit: 10
     groups:
-      # Group minor/patch updates into a single PR to reduce noise
-      dependencies:
-        update-types:
-          - minor
-          - patch
+      # Listed first because Dependabot puts a dependency in the first group it matches.
       # stylelint and stylelint-config-standard are coupled: the config's peer
       # dependency requires a matching stylelint. Group them so a bump of
       # either (including majors) arrives as one PR and merges as one — never
@@ -21,6 +17,11 @@ updates:
         patterns:
           - stylelint
           - stylelint-config-standard
+      # Group minor/patch updates into a single PR to reduce noise
+      dependencies:
+        update-types:
+          - minor
+          - patch
     ignore:
       # Major version bumps that would break the project
       - dependency-name: tailwindcss
