@@ -3,6 +3,8 @@
 # Canonical copy: agent-playbook/ops/ship-gate/ship-review.yml. It pairs with
 # ship-gate.yml, which reads this review's verdict and does everything else
 # (labels, gated-path holds, the CI wait, the merge).
+# Unlike the canonical copy, this one runs on pull_request_target, explained
+# below, and its scope job also sends Dependabot major bumps to review.
 #
 # Runs an LLM reviewer on Ollama Cloud (REVIEWER_MODEL, today glm-5.3) over the
 # PR diff plus the repo's CLAUDE.md, and posts the verdict comments that
@@ -15,14 +17,23 @@
 # process-level independence. To swap reviewers, change REVIEWER_MODEL + the
 # Ollama API base.
 #
-# Why pull_request, not pull_request_target: the reviewer reads the diff and the
-# repo conventions through the GitHub API and git, nothing from the PR runs as
-# code, and this workflow holds no merge credential. Merging lives entirely in
-# ship-gate.yml, which runs only from the default branch (pull_request_target,
-# workflow_run) with SHIP_TOKEN. On this event the workflow file is the PR's own
-# copy, so a PR could edit it — any such PR touches .github/workflows/, an
-# owner-only path that ship-gate.yml holds for the owner's word, whatever
-# verdict it carries.
+# Why pull_request_target, not pull_request: a pull_request run that
+# Dependabot starts gets Dependabot secrets only, never Actions secrets. This
+# repo has no Dependabot secrets, so OLLAMA_API_KEY was empty and every
+# Dependabot major bump failed closed with no verdict. A pull_request_target
+# run gets Actions secrets for Dependabot heads too. GitHub withholds them only
+# when the PR's base branch was itself created by Dependabot.
+# This event holds OLLAMA_API_KEY and a GITHUB_TOKEN with pull-requests and
+# issues write, so nothing from the PR ever runs here. The checkout is the
+# base SHA, the diff and file list are read as data through the GitHub API, no
+# step runs npm, a build or any script from the PR, and fork PRs are skipped
+# because both jobs require the head repo to be this repo. The workflow holds
+# no merge credential either; merging lives entirely in ship-gate.yml with
+# SHIP_TOKEN.
+# On this event the workflow file is the default branch's copy, so a PR cannot
+# edit its own review. An edit to this file takes effect only once merged, and
+# a PR making one touches .github/workflows/, an owner-only path that
+# ship-gate.yml holds for the owner's word, whatever verdict it carries.
 #
 # Fail-closed by construction: missing secret, API error, truncation, malformed
 # verdict, SHA mismatch — each fails the job or blocks the clean verdict, and
@@ -30,25 +41,69 @@
 name: Ship review
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
 
 jobs:
+  scope:
+    # Decide whether the review runs. Non-Dependabot PRs are always reviewed
+    # (the gate's path). Dependabot minor/patch bumps stay review-less and keep
+    # merging through dependabot-auto-merge.yml; only Dependabot MAJOR bumps get
+    # the ship review, after which ship-gate.yml merges them like any
+    # gated-path PR: a clean independent review at the head SHA plus green CI.
+    name: scope
+    # Fork guard. pull_request_target hands secrets to fork PRs too, so only
+    # same-repo heads run. The review job repeats the check.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      review: ${{ steps.decide.outputs.review }}
+    steps:
+      - name: Dependabot update type
+        id: meta
+        if: github.actor == 'dependabot[bot]'
+        uses: dependabot/fetch-metadata@21025c705c08248db411dc16f3619e6b5f9ea21a # v2.5.0
+        with:
+          github-token: ${{ github.token }}
+      - name: Review scope
+        id: decide
+        env:
+          ACTOR: ${{ github.actor }}
+          TYPE: ${{ steps.meta.outputs.update-type }}
+        run: |
+          set -euo pipefail
+          if [ "$ACTOR" != "dependabot[bot]" ]; then
+            echo "review=true" >> "$GITHUB_OUTPUT"
+          elif [ "$TYPE" = "version-update:semver-major" ]; then
+            echo "review=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Dependabot minor/patch bump: no ship review (it merges through dependabot-auto-merge.yml)"
+            echo "review=false" >> "$GITHUB_OUTPUT"
+          fi
+
   review:
+    needs: scope
     # The job name is the check-run name.
     name: ship-review
     # A push supersedes the review of the head before it.
     concurrency:
       group: ship-review-${{ github.event.pull_request.number }}
       cancel-in-progress: true
-    # Same-repo, non-draft, non-Dependabot PRs into the default branch only:
-    # Dependabot PRs merge through dependabot-auto-merge.yml and the gate skips
-    # them; a PR targeting another branch is not judged by the gate anyway.
+    # Same-repo, non-draft PRs into the default branch, scoped by `scope`:
+    # every non-Dependabot PR, and Dependabot major bumps only. A PR targeting
+    # another branch is not judged by the gate anyway.
     if: >-
+      needs.scope.outputs.review == 'true' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == github.event.repository.default_branch &&
-      github.event.pull_request.draft == false &&
-      github.actor != 'dependabot[bot]'
+      github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -70,8 +125,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           # The repo conventions come from the trusted base tip, not the PR.
+          # Never the PR head, because this job holds secrets.
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 1
+          # gh authenticates with GH_TOKEN; git itself needs no stored token.
+          persist-credentials: false
 
       - name: Independent review (Ollama Cloud)
         id: review
@@ -82,7 +140,8 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR: ${{ github.event.pull_request.number }}
           # Actions does not export the token automatically; gh needs it for
-          # `pr diff` / `api`. Read-only on pull_request events.
+          # `pr diff` / `api`. It is not read-only. It carries this job's
+          # pull-requests and issues write, and this step only reads with it.
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
