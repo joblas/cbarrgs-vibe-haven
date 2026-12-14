@@ -62,17 +62,20 @@ jobs:
     concurrency:
       group: ship-gate-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
       cancel-in-progress: true
-    # workflow_run: only a review of a same-repo PR that actually ran. Skipped
-    # (draft, dependabot) and cancelled (superseded by a push) reviews say nothing.
+    # workflow_run: only a review of a same-repo PR that actually ran. The review
+    # now runs on pull_request_target and ran on pull_request before, so both
+    # events count.
+    # Skipped (draft, dependabot) and cancelled (superseded by a push) reviews
+    # say nothing.
     if: >-
       (github.event_name == 'pull_request_target' &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.draft == false &&
-       github.actor != 'dependabot[bot]' &&
        (github.event.action != 'labeled' ||
         (github.event.label.name == 'joe-approved' && github.actor == github.repository_owner))) ||
       (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.event == 'pull_request' &&
+       (github.event.workflow_run.event == 'pull_request' ||
+        github.event.workflow_run.event == 'pull_request_target') &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
        toJSON(github.event.workflow_run.pull_requests) != '[]' &&
        github.event.workflow_run.conclusion != 'skipped' &&
@@ -199,7 +202,7 @@ jobs:
           # list can be empty for an open PR (seen on #144, 2026-11-11).
           head_ref=$(gh pr view "$PR" --json headRefName --jq .headRefName)
           reviewed=$(gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" | jq -r --arg b "$head_ref" \
-            '[.workflow_runs[] | select((.path | split("@")[0]) == ".github/workflows/ship-review.yml" and .event == "pull_request" and .head_branch == $b)] | max_by(.run_number) | if . == null then "none" else (.conclusion // "pending") end')
+            '[.workflow_runs[] | select((.path | split("@")[0]) == ".github/workflows/ship-review.yml" and (.event == "pull_request" or .event == "pull_request_target") and .head_branch == $b)] | max_by(.run_number) | if . == null then "none" else (.conclusion // "pending") end')
           if [ "$reviewed" != "success" ]; then
             gh pr edit "$PR" --remove-label ship-reviewed 2>/dev/null || true
             echo "::notice::a clean comment exists at $HEAD_SHA but the latest Ship review run for PR $PR there is '$reviewed'; not merging"
@@ -267,10 +270,12 @@ jobs:
             # The owner's word binds to a head. The void-approval job strips the
             # label on every push, and this check backs it up: the latest
             # joe-approved label event must be newer than the latest pull_request
-            # run for this head. CI and the review start a new one each time the
-            # SHA becomes the head (opened, synchronize, reopened, ready for
-            # review), including a force-push back to an older SHA; adding a
-            # label starts none. Unknown either way = stale = hold.
+            # run for this head. CI starts a new one each time the SHA becomes
+            # the head (opened, synchronize, reopened), including a force-push
+            # back to an older SHA; adding a label starts none. Unknown either
+            # way = stale = hold. pull_request_target runs, the review's and
+            # this gate's, do not count. This gate's own run for the
+            # joe-approved label would postdate the label and void it.
             # Only the owner's own label event counts (the agent account can add
             # labels, and on repos it does not own that must not release a hold);
             # on repos the agent account owns it is the owner account itself.
@@ -367,7 +372,6 @@ jobs:
     if: >-
       github.event_name == 'pull_request_target' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.actor != 'dependabot[bot]' &&
       contains(fromJSON('["synchronize", "reopened", "ready_for_review"]'), github.event.action)
     runs-on: ubuntu-latest
     timeout-minutes: 5
